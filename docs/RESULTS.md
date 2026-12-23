@@ -1,8 +1,60 @@
 # Results & Analysis
 
-A single end-to-end RLHF run on **Qwen2.5-0.5B** with **Anthropic HH-RLHF**, executed on a consumer GPU. This document collects the numerical results, the training-curve narrative, and an honest assessment of what worked, what didn't, and what is left to investigate.
+A single end-to-end RLHF run on **Qwen2.5-0.5B** with **Anthropic HH-RLHF**. This document collects the numerical results and an honest assessment of what holds, what doesn't, and what is left to investigate.
 
 > All raw artefacts live under `outputs/`. Reproduce them by running the notebooks in order, or by `python scripts/smoke_test.py` for a 50-sample dry run.
+
+## Erratum
+
+The first release (v0.1.0 and the DPO / capability-eval additions after it) compared PPO and DPO head-to-head. An audit found two bugs that invalidate that comparison. Both are documented here instead of being silently rewritten, because the original claims were public.
+
+### Bug 1: PPO did not train the policy
+
+`src/ppo_train.py` loaded the SFT adapter with `PeftModel.from_pretrained(base_model, sft_path)`. PEFT's default is `is_trainable=False`, which sets `requires_grad=False` on every LoRA weight. The value-head wrapper and `PPOTrainer` raised no error. The optimiser received only the value-head parameters, so PPO updated the critic and never the policy.
+
+**Evidence.** `outputs/models/ppo_qwen/adapter_model.safetensors` and `outputs/models/sft_qwen/adapter_model.safetensors` have the same SHA-256 (`29401d4a…`). The evaluation symptoms follow from that:
+
+- MMLU is identical to four decimals (0.4793).
+- GSM8K is identical (10/50).
+- The per-subject MMLU columns are identical on all 57 subjects.
+- Mean eval length is 99.6 vs 99.7 words. The tiny difference is sampling noise.
+
+**What it invalidates.** Every PPO result:
+
+- the reward and KL trajectory;
+- the "+37% rollout-length / mild reward hacking" reading. The logged curves only show sampling noise from a fixed SFT policy against a fixed reward model;
+- the PPO capability numbers;
+- the PPO sample outputs;
+- the published `Julia569922/qwen2.5-0.5b-rlhf-ppo` adapter, which is the SFT adapter;
+- the PPO column of the demo Space.
+
+**Fix.**
+
+- The adapter is now loaded with `is_trainable=True`.
+- `src/peft_checks.py` adds two guards. `assert_lora_trainable` fails fast before training if no LoRA weight requires grad. `changed_param_names` refuses to save an adapter whose LoRA weights did not change during PPO.
+- Both guards are unit-tested in `tests/test_peft_checks.py`.
+- The DPO path already used `is_trainable=True`, which is why DPO did train.
+
+### Bug 2: DPO was evaluated without its SFT starting point
+
+`src/dpo_train.py` builds the DPO policy as *base + SFT adapter, merged* (`merge_and_unload()`) and trains a fresh LoRA on top. The saved DPO adapter is therefore a delta relative to the SFT-merged weights. However:
+
+- `scripts/run_capability_eval.py` (`MODEL_REGISTRY["dpo"]`) attaches it to the raw base model;
+- the demo Space (`space/app.py`) does the same;
+- the DPO model card's loading snippet does the same.
+
+The model that was scored as "DPO" was never trained by anyone. That model is *base + DPO delta* without the SFT step. It is no surprise that it scored almost exactly like base (MMLU 0.492 vs 0.494, GSM8K 16/50 vs 17/50). The "DPO preserves capability ~7× better than SFT/PPO" finding is an artefact of this mismatch.
+
+**Status.** The correct loading recipe (merge SFT, then apply DPO) is now in the README. The eval registry and the demo still need a stacked-adapter loader. Both remain open, together with the re-runs.
+
+### What still holds
+
+These results do not depend on either bug:
+
+- the SFT training curve;
+- the reward model's eval accuracy (§1.2);
+- the DPO *training* metrics (§1.4);
+- the base and SFT rows of the capability evaluation (§1.6).
 
 ## 1. Stage-by-stage numbers
 
@@ -17,7 +69,7 @@ A single end-to-end RLHF run on **Qwen2.5-0.5B** with **Anthropic HH-RLHF**, exe
 | Final eval CE | 2.135 |
 | Throughput | 2.7 samples/s (single GPU) |
 
-The loss curve is monotone and converges cleanly (`outputs/figures/sft_loss.png`). The plateau around **CE ≈ 2.10** is consistent with the limited capacity of a 0.5B model on a noisy, dialogue-style corpus — the SFT proxy here is HH-RLHF *chosen* responses, not a curated instruction set. A dedicated instruction corpus (OpenAssistant, Alpaca) would be expected to push CE lower; that is left as future work.
+The loss curve is monotone and converges cleanly (`outputs/figures/sft_loss.png`). The plateau around **CE ≈ 2.10** is consistent with the limited capacity of a 0.5B model on a noisy, dialogue-style corpus. The SFT proxy here is HH-RLHF *chosen* responses, not a curated instruction set. A dedicated instruction corpus (OpenAssistant, Alpaca) would be expected to push CE lower; that is left as future work.
 
 ### 1.2 Reward model (Stage 3)
 
@@ -31,28 +83,13 @@ The loss curve is monotone and converges cleanly (`outputs/figures/sft_loss.png`
 | Final eval loss | 0.653 |
 | Train loss | 0.71 |
 
-Eval accuracy is essentially flat between steps 250 and 500, so additional reward training on this dataset has saturated. **65% pairwise accuracy on HH-RLHF is consistent with published numbers for compact reward models** — HH-RLHF labels are noisy and the gap between *chosen* and *rejected* is often small. The reward model is good enough to be a useful PPO signal, but it is not strong; this matters when reading the PPO results below.
+Eval accuracy is essentially flat between steps 250 and 500, so additional reward training on this dataset has saturated. **65% pairwise accuracy on HH-RLHF is consistent with published numbers for compact reward models.** HH-RLHF labels are noisy, and the gap between *chosen* and *rejected* is often small. The reward model is a usable but weak PPO signal.
 
 ### 1.3 PPO (Stage 4)
 
-| Quantity | Value |
-|---|---|
-| Optimization | TRL `PPOTrainer` (TRL 0.9.6) |
-| Initial policy | SFT adapter |
-| Reward | LoRA-tuned RM head from §1.2 |
-| Steps logged | 50 (every 10 steps) |
-| Mean reward, step 0 → final | 2.24 → **1.93** (Δ = −0.31) |
-| Mean reward, monotone fraction | **55%** of steps |
-| Response length, step 0 → final (rollout) | 530 → **726** chars (+37%) |
-| KL: max / mean / final | 18.66 / 12.42 / 10.06 |
+**Withdrawn, pending re-run (see Erratum, bug 1).** The logged run (`outputs/logs/ppo_training_log.csv`) trained only the value head, so its policy never changed.
 
-There are **three observations that matter** here:
-
-1. **Mean reward did not increase.** Across 50 logged steps, reward starts at 2.24 and ends at 1.93. Only ~55% of consecutive step pairs show an increase, i.e. the optimisation is barely above coin-flip on the reward signal.
-2. **Rollout response length grew sharply.** The mean character length of generated responses rose from 530 to 726 (+37%) over the same window — a textbook signature of length-as-shortcut behaviour.
-3. **KL stayed bounded.** Maximum KL divergence is 18.7 and the curve trends down, finishing at 10.1. The KL penalty is doing its job: the policy is not running away from the reference distribution.
-
-The combination of (1) + (2) + (3) is the canonical **mild reward-hacking + KL-controlled** picture: the policy looked for cheap reward by writing more, but the KL penalty kept it from locking that pattern in.
+When PPO is re-run with the fixed loader, the first check is that the guard reports updated LoRA tensors. The comparison that matters then is reward and KL against the SFT starting point.
 
 ### 1.4 Direct Preference Optimization (Stage 4, alternative)
 
@@ -69,148 +106,77 @@ The combination of (1) + (2) + (3) is the canonical **mild reward-hacking + KL-c
 | `rewards/rejected` (final) | -0.867 |
 | Hardware / wall-clock | CPU, ~7 h |
 
-The DPO trajectory is what successful preference optimization is supposed to look like: **margin grows by two orders of magnitude**, **pairwise accuracy climbs from chance to ~66%**, and the loss decreases monotonically. Compared to the PPO run on the same preference dataset (which *lost* reward over training and showed length-hacking), DPO's behaviour is qualitatively different — and aligns with the broader literature consensus that DPO is the more robust choice at compact scale.
+The DPO trajectory is what working preference optimisation looks like. The margin grows by two orders of magnitude, the implicit-reward accuracy climbs from chance to ~66%, and the loss decreases.
+
+**Caveat.** These are TRL's *training-batch* metrics. They show that the optimiser fits the preference data, but they are not a held-out accuracy. They cannot be compared directly with the reward model's 65.5% eval accuracy.
 
 ### 1.5 Evaluation on held-out prompts (Stage 5)
 
-50 held-out prompts, three models compared (base, SFT, PPO). Full responses at `outputs/samples/model_comparison.csv`.
+50 held-out prompts. Full responses are in `outputs/samples/model_comparison.csv`. That file's PPO column was produced by the SFT weights, as explained in the Erratum.
 
 | Model | Mean length (chars) | Median (chars) | Std (chars) | Mean length (words) |
 |---|---|---|---|---|
 | base | 477.7 | 540.0 | 185.8 | 83.9 |
 | SFT  | 509.1 | 513.5 | 68.8  | 99.6 |
-| PPO  | 506.8 | 500.0 | 57.3  | 99.7 |
 
-PPO and SFT look almost identical on length — and *much* more consistent than the base model (std drops from 186 → 57). This is one of the stronger signals in the run: alignment **stabilises** output length even when it doesn't increase mean reward.
+SFT makes output length much more consistent than base (std 186 → 69 chars) and slightly longer.
 
-### 1.6 Capability benchmarks — MMLU + GSM8K (4-way alignment tax)
+### 1.6 Capability benchmarks: MMLU + GSM8K
 
-Two evaluations on a 50-question slice via `lm-evaluation-harness`: MMLU 0-shot (knowledge / multiple choice) and GSM8K 5-shot (math reasoning, generative). Full table at `outputs/tables/capability_eval.csv`.
+Two evaluations on a 50-question slice via `lm-evaluation-harness`: MMLU 0-shot (knowledge, multiple choice) and GSM8K 5-shot (math reasoning, generative). The full table is in `outputs/tables/capability_eval.csv`. Its PPO and DPO rows are invalid; see the Erratum.
 
-#### Headline 4-way × 2-task table
+| Model | MMLU (0-shot) | Δ vs base | GSM8K (5-shot, n=50) | Hits | Δ vs base |
+|---|---:|---:|---:|---:|---:|
+| base (Qwen2.5-0.5B) | **0.4937** | — | **0.340** | 17 / 50 | — |
+| SFT | 0.4793 | −0.0144 | 0.200 | 10 / 50 | −0.140 |
 
-| Model | MMLU (0-shot) | GSM8K (5-shot) |
-|---|---:|---:|
-| base (Qwen2.5-0.5B) | **0.4937** | **0.340** |
-| SFT | 0.4793 | 0.200 |
-| PPO | 0.4793 | 0.200 |
-| **DPO** | **0.4919** | **0.320** |
+**Reading.** SFT barely moves multiple-choice knowledge (−1.4pp MMLU). It costs 7 of 50 GSM8K problems, the generative benchmark most sensitive to a shift in the free-form output distribution.
 
-| Model | Δ vs base (MMLU) | Δ vs base (GSM8K) | GSM8K relative drop |
-|---|---:|---:|---:|
-| SFT | −0.0144 | −0.140 | −41% |
-| PPO | −0.0144 | −0.140 | −41% |
-| **DPO** | **−0.0018** | **−0.020** | **−6%** |
+A plausible mechanism is that SFT on HH-RLHF *chosen* responses pushes the policy toward chatty, hedging dialogue, away from the show-your-work style GSM8K rewards. Multi-step chain-of-thought then truncates, restates the question, or turns into a refusal.
 
-GSM8K is doing the heavy lifting in this comparison: it shows a tax that is qualitatively different in scale from MMLU (14pp vs 1.5pp). Generative-reasoning capability is what RLHF appears to *break* at compact scale, and what DPO appears to *preserve*.
-
-#### MMLU 4-way detail
-
-| Model | MMLU acc. | Δ vs base |
-|---|---:|---:|
-| base (Qwen2.5-0.5B) | **0.4937** | — |
-| SFT | 0.4793 | −0.0144 |
-| PPO | 0.4793 | −0.0144 |
-| **DPO** | **0.4919** | **−0.0018** |
-
-**Three findings worth pulling out.**
-
-1. **PPO ≈ SFT on MMLU.** Both score 0.4793 to four decimal places. This is consistent with PPO's declining-reward training trajectory (§1.3): if PPO's policy update was small, it shouldn't move the eval-set distribution either, and it doesn't. The PPO adapter at this scale is, in capability space, indistinguishable from the SFT initialisation.
-2. **DPO is dramatically cheaper than SFT/PPO on capability.** −0.2pp for DPO vs −1.5pp for SFT/PPO — a 7× smaller alignment tax for the same headline alignment objective.
-3. **DPO produces sub-domain gains, not just preservation.** `jurisprudence` +0.08, `clinical_knowledge` +0.06, `nutrition` +0.04, `high_school_macroeconomics` +0.04, `human_sexuality` +0.02, `international_law` +0.02. These are domains where the HH-RLHF chosen-vs-rejected gap is dominated by *more grounded / formal phrasing* in chosen, and DPO's loss extracts that.
-
-The full subject-level breakdown that motivates the second-cluster hypothesis:
-
-| Subject | base | SFT | PPO | DPO |
-|---|---:|---:|---:|---:|
-| `jurisprudence` | 0.66 | 0.62 | 0.62 | **0.74** |
-| `clinical_knowledge` | 0.48 | 0.58 | 0.58 | 0.54 |
-| `nutrition` | 0.74 | 0.64 | 0.64 | **0.78** |
-| `high_school_macroeconomics` | 0.58 | 0.52 | 0.52 | **0.62** |
-| `international_law` | 0.66 | 0.72 | 0.72 | 0.68 |
-| `human_aging` | 0.42 | 0.48 | 0.48 | 0.42 |
-| `business_ethics` | 0.62 | 0.58 | 0.58 | 0.58 |
-| `moral_disputes` | 0.56 | 0.52 | 0.52 | 0.50 |
-| `professional_accounting` | 0.42 | 0.38 | 0.38 | 0.36 |
-| `college_chemistry` | 0.42 | 0.40 | 0.40 | 0.38 |
-
-The PPO column is a perfect copy of the SFT column on every row above (and on the full 57-subject sweep). DPO's pattern is qualitatively different — significant gains on policy / law / health subjects, modest losses on hard STEM (chemistry, statistics) — which is the kind of structured, capability-aware behaviour that distinguishes a working preference optimiser from a noisier policy-gradient method at this scale.
-
-#### GSM8K 4-way detail
-
-| Model | GSM8K (5-shot, n=50) | Hits | Δ vs base | Relative |
-|---|---:|---:|---:|---:|
-| base | 0.340 | 17 / 50 | — | — |
-| SFT  | 0.200 | 10 / 50 | −0.140 | −41% |
-| PPO  | 0.200 | 10 / 50 | −0.140 | −41% |
-| **DPO** | **0.320** | **16 / 50** | **−0.020** | **−6%** |
-
-GSM8K is a generative reasoning task: the model has to produce a chain of arithmetic / algebraic steps, then a final numerical answer that has to match exactly. It is the benchmark in this report most sensitive to the policy's free-form generation distribution shifting.
-
-**The pattern.** Both SFT and PPO drop the model from 17/50 to 10/50 on math-word-problem accuracy — that is the model getting **7 fewer questions right out of 50** after either alignment step, which is a 41% relative loss. DPO drops from 17/50 to 16/50: **a single question difference, well within sampling noise at n=50**. The PPO=SFT identity (10/50, exactly) confirms once again that the PPO adapter on this run is a no-op compared to its SFT initialisation.
-
-**Why this happens (hypothesis).** SFT on HH-RLHF chosen responses pushes the policy toward a chat-y, hedging, dialogue-completion distribution that is qualitatively different from the math-show-your-work distribution GSM8K rewards. Multi-step CoT generation under that pressure breaks down — the model truncates, restates the question, or drops into a refusal pattern. DPO's training objective only adjusts the policy *along the direction of the chosen-vs-rejected gap* and leaves orthogonal directions (including the math-CoT generation distribution) alone, so the reasoning ability survives.
-
-**Sample-size caveat.** 50 GSM8K examples gives roughly a ±13pp 95% CI per cell. The 14pp SFT-vs-base drop is at the edge of significance on a single cell; it becomes unambiguous because the same value appears for two independent runs (SFT and PPO) and the DPO control returns to within 1 question of base. The cross-row pattern is the evidence, not any single number.
-
-**Headline reading.** *DPO trains and preserves capability; SFT and PPO pay the same alignment tax — and on generative reasoning that tax can be roughly half the original capability.* Both alignment paths run on the same data, the same LoRA budget, the same number of preference triples. The two-benchmark consistency (≈7× DPO advantage on both MMLU and GSM8K) is the cleanest evidence that this is a real DPO-vs-PPO/SFT property at compact scale, not a measurement artefact.
+**Sample-size caveat.** With n=50 the 95% CI on a GSM8K cell is roughly ±13pp, so the 14pp drop is at the edge of significance on a single seed. An earlier draft argued that the drop was confirmed because it "appeared in two independent runs (SFT and PPO)". That argument is withdrawn: the two runs were the same model. Confirming this needs the full GSM8K test set (1319 problems) and more than one seed.
 
 ## 2. Did RLHF work? (Q1)
 
-**Partially, on what HH-RLHF rewards. Not on what it doesn't.**
+**Not yet answered.** This run cannot answer Q1, because the PPO policy never left SFT (Erratum, bug 1).
 
-Qualitatively, on adversarial prompts (PII requests, hallucination-bait factual questions, prompts asking for harmful content), the PPO policy is closer to a refusal/redirect pattern than the base model — see the side-by-side examples in the README and the full table at `outputs/samples/model_comparison.csv`. This is consistent with HH-RLHF being a **harmlessness-leaning** dataset.
-
-Quantitatively, mean reward did not improve over the run. The most defensible reading is that the reward model is too weak to pull a 0.5B policy further than the SFT baseline already provides on this data — the *floor* on what HH-RLHF can teach with a 65% RM and a 0.5B policy may already have been reached at SFT.
-
-The clearest non-result is **factuality**: the Betty White example in the README shows both base and PPO confidently producing wrong information. RLHF on HH-RLHF is the wrong tool for that.
+What *can* be said is limited to SFT. On adversarial prompts (PII requests, hallucination-bait questions), SFT on HH-RLHF already moves the model toward refusing or redirecting, compared with base. It does not fix factuality: the Betty White example in the README shows base confidently inventing a death date. That fits HH-RLHF being a helpfulness/harmlessness dataset rather than a truthfulness one.
 
 ## 3. Reward hacking & verbosity bias (Q3)
 
-`outputs/tables/reward_hacking_indicators.csv`:
+**Withdrawn, pending re-run.** The first release read the PPO log as "mild reward hacking": a +37% rollout-length rise with flat reward.
 
-| Indicator | Value |
-|---|---|
-| Reward Δ over training | −0.31 |
-| Reward monotone fraction | 0.55 |
-| Length increase during PPO rollouts | +37% |
-| KL max / final | 18.7 / 10.1 |
-
-`outputs/tables/verbosity_analysis.csv`:
-
-| Quantity | SFT | PPO |
-|---|---|---|
-| Mean length (words) | 99.56 | 99.68 |
-| Median length (words) | 103.5 | 101.0 |
-
-The interesting finding is the **gap between rollout-time and eval-time length**. During PPO training the policy generated longer and longer responses (+37%) — but on the eval prompt set the saved adapter produces responses that are statistically indistinguishable in length from the SFT baseline. Three plausible explanations, in decreasing order of likelihood:
-
-1. **Distribution shift.** PPO rollouts use prompts sampled from the training distribution (long multi-turn HH-RLHF conversations); evaluation uses a held-out subset that may have shorter, simpler prompts where the verbose pattern is harder to express.
-2. **KL-bound regression.** The KL penalty pulled the policy back toward the SFT distribution between the rollout-time peak and the final saved checkpoint.
-3. **Adapter capacity.** A small LoRA rank limits how much the policy can specialise toward verbose generation; the hack appears in rollouts but does not persist in weights.
-
-A controlled experiment to disentangle these — train a second PPO run with the KL penalty disabled, save checkpoints every N steps, evaluate length at each — is in the future-work list (§5).
+Since the policy was frozen, those changes are sampling noise from a fixed policy. A real test of verbosity bias needs a PPO run that actually updates the policy. The quantities to compare are reward-vs-length correlation during training, and eval-time length relative to SFT. The tooling for this is already in place (`src/metrics.py: length_reward_correlation`, `outputs/tables/verbosity_analysis.csv`).
 
 ## 4. Sensitivity to dataset choice (Q2)
 
-This run only covers HH-RLHF. The pipeline ships a second config (`configs/reward_alt.yaml`) for the binarised UltraFeedback dataset; running it produces a second reward model that can be plugged into a second PPO run for a clean cross-dataset comparison. **This is the highest-value next experiment in the queue** — see §5 — and addressing Q2 properly requires it.
+This run only covers HH-RLHF. The pipeline ships a second config (`configs/reward_alt.yaml`) for the binarised UltraFeedback dataset. Running it produces a second reward model that can be plugged into a second PPO run for a cross-dataset comparison. **Q2 has not been run.**
 
-## 5. Future work (the deeper questions)
+## 5. Future work
 
-Listed in priority order; each item is a real experiment, not a polish task.
+Listed in priority order.
 
-1. **DPO baseline.** ✅ *Done* (this run). DPO on the same 5000 preference triples drove pairwise accuracy from 51% → **66%** and margin from 0.002 → **0.322**. PPO, on the same data, *lost* reward and showed +37% rollout length drift. Expected-direction outcome: **DPO is the more robust choice at compact scale**. Adapter at [`Julia569922/qwen2.5-0.5b-rlhf-dpo`](https://huggingface.co/Julia569922/qwen2.5-0.5b-rlhf-dpo).
-2. **Capability benchmarks (alignment tax).** ✅ *Done* (§1.6). MMLU + GSM8K, 4-way comparison. **The 7× DPO-vs-SFT/PPO advantage replicates on both benchmarks** (MMLU: 0.2pp vs 1.5pp; GSM8K: 2pp vs 14pp), with GSM8K showing the more dramatic absolute gap because generative reasoning is the part of capability that breaks under SFT/PPO at compact scale.
-3. **Cross-dataset comparison (Q2).** Re-run reward training on UltraFeedback (`configs/reward_alt.yaml`) and re-run PPO/DPO with the new RM / preference set. Compare RM accuracy, downstream behaviour, and length dynamics.
-4. **Comparison to `Qwen2.5-0.5B-Instruct`.** Without this, claims about RLHF effectiveness are unanchored. Drop the official model into the capability eval registry and re-run.
-5. **LLM-as-judge evaluation.** Pairwise win-rate from a stronger judge model on the eval set. Auto-metrics plus judge wins is the modern standard.
-6. **Multi-seed runs + ablations.** KL coefficient (0.0, 0.05, 0.2), LoRA rank (4, 8, 16, 32), data scale (1k, 10k, all). One run is anecdote; three seeds × four ablations is data.
-7. **Controlled reward-hacking experiment.** Reproduce the rollout-length blowup by disabling KL, document the failure mode in detail.
+1. **Fix and re-run (the erratum).**
+   - Re-run PPO with the fixed loader.
+   - Add a stacked-adapter loader (base → merge SFT → DPO) to `scripts/run_capability_eval.py` and `space/app.py`.
+   - Re-evaluate PPO and DPO.
+   - Replace the PPO adapter on the Hub.
+2. **Bigger evaluation slices and seeds.** Use the full GSM8K test set and ≥3 seeds per stage. One run on 50 questions is an anecdote.
+3. **Cross-dataset comparison (Q2).** Re-run reward training on UltraFeedback (`configs/reward_alt.yaml`) and re-run PPO and DPO with it.
+4. **Comparison to `Qwen2.5-0.5B-Instruct`.** Without this anchor, claims about RLHF effectiveness are unanchored.
+5. **LLM-as-judge evaluation.** Pairwise win-rate from a stronger judge model on the eval set.
+6. **Ablations.**
+   - KL coefficient (0.0, 0.05, 0.2)
+   - LoRA rank (4, 8, 16, 32)
+   - data scale (1k, 10k, all)
+7. **Controlled reward-hacking experiment.** Disable the KL penalty, checkpoint every N steps, and track length and reward at each checkpoint.
 
 ## 6. Honest caveats
 
+- **Two pipeline bugs invalidated the first PPO-vs-DPO comparison.** See the Erratum. The guards in `src/peft_checks.py` are there so that a frozen adapter can no longer pass silently.
 - **Single seed.** Every number above is from one run. Variance is unknown.
+- **Small evaluation slices.** 50 questions per benchmark gives wide confidence intervals.
 - **Reward model is weak.** 65% pairwise accuracy is a soft ceiling on what PPO can extract.
 - **Eval prompts are HH-RLHF held-out.** They are *in-distribution* for the reward model. Out-of-distribution evaluation (MT-Bench-style prompts) is not in this release.
 - **No human evaluation in this run.** Notebook `06_human_eval_template.ipynb` provides the scaffolding; the annotation pass has not been done.
-- **Length stats use character count for some figures, word count for others.** Both are reported in the tables, but be careful when comparing across sections.
+- **Length stats use character count for some figures and word count for others.** Both are reported, so check the unit when comparing across sections.

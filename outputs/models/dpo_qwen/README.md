@@ -29,12 +29,14 @@ DPO-aligned LoRA adapter produced by Stage 4 (alternative path) of the [`rlhf-co
 | `rewards/chosen` (implicit log-ratio) | -0.002 | -0.545 |
 | `rewards/rejected` | -0.004 | -0.867 |
 
-The model learned: pairwise preference accuracy rose from chance (51%) to **66%**, and the chosen-vs-rejected margin grew by two orders of magnitude. This is in clear contrast to the PPO run for the same task (mean reward *decreased* over training) — exactly the textbook story for DPO at compact scale.
+On training batches, the implicit-reward accuracy rose from chance (51%) to **66%**, and the chosen-vs-rejected margin grew by two orders of magnitude. These are training metrics, not held-out accuracy.
 
 Training config and CSV log: `outputs/logs/dpo_config_snapshot.yaml`, `outputs/logs/dpo_training_log.csv`.
 Plot: `outputs/figures/dpo_training.png`.
 
 ## Loading
+
+This adapter was trained on top of the **SFT weights merged into the base**, so it has to be applied the same way. Attaching it directly to the raw base model gives a model that was never trained. An earlier version of this card did exactly that.
 
 From the Hugging Face Hub:
 
@@ -43,12 +45,14 @@ from peft import PeftModel
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
 base = AutoModelForCausalLM.from_pretrained("Qwen/Qwen2.5-0.5B")
-model = PeftModel.from_pretrained(base, "Julia569922/qwen2.5-0.5b-rlhf-dpo")
+sft = PeftModel.from_pretrained(base, "Julia569922/qwen2.5-0.5b-rlhf-sft").merge_and_unload()
+model = PeftModel.from_pretrained(sft, "Julia569922/qwen2.5-0.5b-rlhf-dpo")
 tok = AutoTokenizer.from_pretrained("Julia569922/qwen2.5-0.5b-rlhf-dpo")
 ```
 
 From this repository:
 
 ```python
-model = PeftModel.from_pretrained(base, "outputs/models/dpo_qwen")
+sft = PeftModel.from_pretrained(base, "outputs/models/sft_qwen").merge_and_unload()
+model = PeftModel.from_pretrained(sft, "outputs/models/dpo_qwen")
 ```
