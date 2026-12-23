@@ -149,8 +149,21 @@ def run_ppo(
         trust_remote_code=True,
         torch_dtype=compute_dtype,
     )
-    base_model = PeftModel.from_pretrained(base_model, sft_path)
+    # is_trainable=True is essential: the default freezes every LoRA weight,
+    # PPO then silently trains only the value head, and the saved "PPO"
+    # adapter is identical to the SFT one (see docs/RESULTS.md, Erratum).
+    base_model = PeftModel.from_pretrained(base_model, sft_path, is_trainable=True)
     model = AutoModelForCausalLMWithValueHead.from_pretrained(base_model)
+
+    from src.peft_checks import assert_lora_trainable, changed_param_names
+
+    n_trainable = assert_lora_trainable(model.named_parameters())
+    logger.info("Policy has %d trainable LoRA tensors", n_trainable)
+    lora_before = {
+        name: param.detach().clone()
+        for name, param in model.named_parameters()
+        if "lora_" in name
+    }
 
     # --- Load reward model ---
     from src.model_utils import load_peft_model
@@ -289,6 +302,21 @@ def run_ppo(
 
     # Save PPO log
     ppo_logger.save()
+
+    # Refuse to save an adapter that PPO never moved: it would be published
+    # under the PPO name while being the SFT policy.
+    lora_after = {
+        name: param.detach()
+        for name, param in model.named_parameters()
+        if "lora_" in name
+    }
+    changed = changed_param_names(lora_before, lora_after, torch.equal)
+    if not changed:
+        raise RuntimeError(
+            "PPO finished but no LoRA weight changed; not saving the adapter. "
+            "Check that the policy's LoRA parameters require grad."
+        )
+    logger.info("PPO updated %d / %d LoRA tensors", len(changed), len(lora_before))
 
     # Save aligned model
     output_dir = ppo_cfg_dict.get("output_dir", "outputs/models/ppo_qwen")

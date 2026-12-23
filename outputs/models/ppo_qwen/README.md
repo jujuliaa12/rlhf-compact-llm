@@ -10,6 +10,8 @@ tags:
 
 # PPO-Qwen2.5-0.5B (LoRA adapter)
 
+> **⚠️ This adapter is not a PPO-trained policy.** A loading bug (the SFT adapter was loaded without `is_trainable=True`) froze the LoRA weights during PPO. The file is byte-for-byte identical to the SFT adapter. It will be replaced after the PPO re-run. Until then, use the SFT adapter. See the Erratum in `docs/RESULTS.md` of the source repo.
+
 PPO-aligned LoRA adapter produced by Stage 4 of the [`rlhf-compact-llm`](../../..) pipeline.
 
 - **Base model:** `Qwen/Qwen2.5-0.5B`
